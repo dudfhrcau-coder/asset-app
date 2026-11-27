@@ -15,8 +15,19 @@ const FX = "KRW=X";
 type Quote = { price: number; session: string | null; prev: number | null };
 const WRONG = "wrong"; // 시장이 안 맞는 심볼(코스닥 종목의 .KS 등)
 
+// 미국 시간(뉴욕) 기준 날짜와 분(0~1439). 장전 4:00~9:30, 정규 9:30~16:00, 장후 16:00~20:00.
+const nyFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+function ny(t: number) {
+  const parts = Object.fromEntries(nyFmt.formatToParts(new Date(t * 1000)).map((x) => [x.type, x.value]));
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, min: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
 async function yahoo(symbol: string): Promise<Quote | typeof WRONG | null> {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m&includePrePost=true`;
+  const kr = /\.K[SQ]$/.test(symbol) || symbol.includes("="); // 국내 종목과 환율은 장전·장후 구분 없이 1일치
+  // 미국 종목은 2일치를 받아요. 휴장 다음 날 1일치만 받으면 Yahoo가 지난 거래일 자료를 줘서
+  // 그날 장후 가격이 '장전'으로 잘못 표시됐어요(2026-11-27 추수감사절 다음 날).
+  const range = kr ? "1d" : "2d";
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=1m&includePrePost=true`;
   try {
     const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
     if (!r.ok) return null;
@@ -30,17 +41,31 @@ async function yahoo(symbol: string): Promise<Quote | typeof WRONG | null> {
     if (symbol.endsWith(".KS") && ex === "KOSDAQ") return WRONG;
     if (symbol.endsWith(".KQ") && ex !== "KOSDAQ") return WRONG;
     if (meta?.instrumentType === "MUTUALFUND") return WRONG;
-    // 정규장 밖에서 체결된 마지막 1분봉이 있으면 그 가격을 씀
-    const prev = typeof meta?.chartPreviousClose === "number" ? meta.chartPreviousClose : null;
-    const reg = meta?.currentTradingPeriod?.regular;
     const ts: number[] = res?.timestamp ?? [];
     const close: (number | null)[] = res?.indicators?.quote?.[0]?.close ?? [];
-    for (let i = ts.length - 1; i >= 0; i--) {
-      if (typeof close[i] !== "number") continue;
-      if (reg && ts[i] >= reg.end) return { price: close[i] as number, session: "post", prev };
-      if (reg && ts[i] < reg.start) return { price: close[i] as number, session: "pre", prev };
-      break;
+    const cpc = typeof meta?.chartPreviousClose === "number" ? meta.chartPreviousClose : null;
+    if (kr) return { price: p, session: null, prev: cpc };
+
+    // 마지막으로 체결된 1분봉
+    let last = -1;
+    for (let i = ts.length - 1; i >= 0; i--) if (typeof close[i] === "number") { last = i; break; }
+    if (last < 0) return { price: p, session: null, prev: cpc };
+    const lb = ny(ts[last]);
+    // prev = 그 가격이 나온 날 바로 전 거래일의 정규장 종가
+    const regDay = typeof meta?.regularMarketTime === "number" ? ny(meta.regularMarketTime).day : null;
+    let prev: number | null = null;
+    if (regDay && lb.day > regDay) {
+      prev = p; // 새 거래일 장전: 정규장 마지막 가격(=전날 공식 종가)
+    } else {
+      for (let i = last; i >= 0; i--) {
+        if (typeof close[i] !== "number") continue;
+        const b = ny(ts[i]);
+        if (b.day < lb.day && b.min >= 570 && b.min < 960) { prev = close[i] as number; break; }
+      }
+      prev ??= cpc;
     }
+    if (lb.min < 570) return { price: close[last] as number, session: "pre", prev };
+    if (lb.min >= 960) return { price: close[last] as number, session: "post", prev };
     return { price: p, session: null, prev };
   } catch {
     return null;
